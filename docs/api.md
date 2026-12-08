@@ -251,7 +251,11 @@ From `chunk.8c47…` (`retrieveToken` / `socketConnect` / `handleMessage`):
 1. `GET /web/api/websockets/token` → `{ value: <token>, metaData: { endpoint } }`;
    endpoint is `wss://webskt.alarm.com:8443/`.
 2. Connect to **`{endpoint}?f=1&auth={token}`**.
-3. Close code **1008** = token rejected → drop the token, fetch a new one. Any other close
+3. Close code **1008** = token rejected → drop the token, fetch a new one. **Seen live
+   2026-12-08: the server closes every connection with 1008 after 5 to 6 minutes** (the
+   session itself stays valid; no re-login), so 1008 is how a token runs out. The
+   integration reconnects at once with a new token when the connection had been up for
+   2 minutes or more, and backs off otherwise. Any other close
    except 1000 → reconnect after `floor(1000 * max(rand * t + 5, 5))` ms where
    `t = min(1.5^(attempt-5) + 10, 50) - 5` (roughly 5–50 s, growing).
 4. Each message is JSON with `UnitId` and `DeviceId` (device id = `"{UnitId}-{DeviceId}"`)

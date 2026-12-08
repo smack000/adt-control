@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 
 import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 import pytest
 
+from custom_components.adt_control import websocket as push
 from custom_components.adt_control.api import (
     AdtAuthError,
     AdtCommandError,
@@ -17,6 +20,7 @@ from custom_components.adt_control.api import (
     TwoFactorType,
 )
 from custom_components.adt_control.websocket import (
+    PushListener,
     PushMessage,
     describe,
     reconnect_delay,
@@ -386,3 +390,94 @@ async def test_login_backoff_grows(fake: FakeAdt, base_url: str) -> None:
         await client.login()
     assert fake.login_posts == 2
     await client.session.close()
+
+
+# ---- review of 2026-12-08: the push token runs out every 5 to 6 minutes (close 1008)
+
+
+class _PushClient:
+    """What PushListener uses of the client."""
+
+    def __init__(self, session: aiohttp.ClientSession, url: str) -> None:
+        self.session = session
+        self.url = url
+
+    async def get_websocket_endpoint(self) -> str:
+        return self.url
+
+
+async def _push_after_1008(
+    monkeypatch: pytest.MonkeyPatch, healthy_after: float
+) -> tuple[PushListener, list[bool], list[int]]:
+    """Run a listener against a server that closes the first connection with 1008.
+
+    Returns once the second connection is up: the listener, the statuses it reported
+    and the reconnect waits it asked for.
+    """
+    connections = 0
+
+    async def handler(request: web.Request) -> web.WebSocketResponse:
+        nonlocal connections
+        connections += 1
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        if connections == 1:
+            await ws.close(code=push.TOKEN_REJECTED)
+        else:
+            await ws.send_str('{"UnitId": 1, "DeviceId": 2}')
+            await ws.receive()
+        return ws
+
+    waits: list[int] = []
+
+    def no_wait(attempt: int) -> float:
+        waits.append(attempt)
+        return 0
+
+    monkeypatch.setattr(push, "HEALTHY_AFTER", healthy_after)
+    monkeypatch.setattr(push, "reconnect_delay", no_wait)
+    app = web.Application()
+    app.router.add_get("/", handler)
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    session = aiohttp.ClientSession()
+    statuses: list[bool] = []
+    second_up = asyncio.Event()
+
+    def on_message(_message: PushMessage) -> None:
+        second_up.set()
+
+    listener = PushListener(
+        _PushClient(session, str(server.make_url("/"))), on_message, statuses.append
+    )
+    task = asyncio.create_task(listener.run())
+    try:
+        async with asyncio.timeout(5):
+            await second_up.wait()
+        seen = list(statuses)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await session.close()
+        await server.close()
+    return listener, seen, waits
+
+
+async def test_push_token_expiry_reconnects_at_once(
+    socket_enabled: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 1008 on a connection that had stayed up is routine: no wait, still connected."""
+    listener, statuses, waits = await _push_after_1008(monkeypatch, 0)
+    assert statuses == [True]
+    assert waits == []
+    assert listener.failures == 0
+
+
+async def test_push_token_rejected_at_once_backs_off(
+    socket_enabled: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 1008 straight after connecting is a rejected token: count it and wait."""
+    listener, statuses, waits = await _push_after_1008(monkeypatch, 120)
+    assert statuses == [True, False, True]
+    assert waits == [1]
+    assert listener.failures == 1

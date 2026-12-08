@@ -5,15 +5,18 @@ The portal opens ``wss://webskt.alarm.com:8443/?f=1&auth=<token>`` with a token 
 2026-12-07; this is the only connection to an alarm.com host). Behaviour copied from
 the portal's own client (``chunk.8c47…``, ``socketConnect`` / ``handleMessage``):
 
-* close code 1008 = token rejected: fetch a new one;
+* close code 1008 = token rejected: fetch a new one. Seen live (2026-12-08): the
+  server closes every connection this way after 5 to 6 minutes, so it is how a token
+  runs out, not a fault;
 * other closes: reconnect after a random wait that grows from 5 s to 50 s;
 * each message is JSON with ``UnitId`` and ``DeviceId``; the device id used everywhere
   else is ``"{UnitId}-{DeviceId}"``.
 
 Differences from the portal, on review: the back-off also applies to repeated 1008s (a
 token that is always rejected must not loop every few seconds), and it resets only after
-a connection stayed up for a while. The URL carries the token, so neither it nor an
-exception that embeds it is ever logged.
+a connection stayed up for a while. A 1008 on a connection that did stay up is the
+routine case: reconnect at once with a new token, and stay "connected" meanwhile. The
+URL carries the token, so neither it nor an exception that embeds it is ever logged.
 
 No Home Assistant imports.
 """
@@ -120,6 +123,7 @@ class PushListener:
         try:
             while True:
                 opened_at: float | None = None
+                expired = False
                 try:
                     url = await self._client.get_websocket_endpoint()
                     async with self._client.session.ws_connect(url, heartbeat=60) as ws:
@@ -127,6 +131,7 @@ class PushListener:
                         self._set_connected(True)
                         await self._listen(ws)
                         reason = f"closed with {ws.close_code}"
+                        expired = ws.close_code == TOKEN_REJECTED
                 except AdtAuthError as err:
                     # The poll raises reauth; push just keeps backing off meanwhile.
                     reason = f"auth: {describe(err)}"
@@ -134,9 +139,16 @@ class PushListener:
                     reason = describe(err)
                 except Exception as err:
                     reason = f"unexpected {describe(err)}"
-                self._set_connected(False)
                 if opened_at is not None and loop.time() - opened_at >= HEALTHY_AFTER:
                     self.failures = 0
+                    if expired:
+                        # The token ran out. Not a failure: no wait, and the status
+                        # stays "connected" unless the reconnect itself fails.
+                        _LOGGER.debug(
+                            "push: token expired, reconnecting with a new one"
+                        )
+                        continue
+                self._set_connected(False)
                 self.failures += 1
                 log = _LOGGER.warning if self.failures == WARN_AFTER else _LOGGER.debug
                 log(

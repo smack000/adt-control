@@ -40,6 +40,8 @@ class AdtAlarmPanel(AdtEntity, AlarmControlPanelEntity):
     """An ADT Control partition."""
 
     _attr_name = None
+    # Changes with every poll; recording it would add a row a minute.
+    _unrecorded_attributes = frozenset({"confirmed_at"})
     # No code to arm or disarm (Jack, 2026-12-07): ADT Control's API needs none, and
     # HA's own login is the guard. Anyone who can use this entity disarms the panel.
     _attr_code_arm_required = False
