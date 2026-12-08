@@ -1,0 +1,72 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "ADT Control",
+        "description": "The login you use at adt.com/control-login.",
+        "data": {
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "two_factor": {
+        "title": "Verification code",
+        "description": "ADT Control sent a code by {method}. Enter it to trust Home Assistant as a device, so it won't be asked again.",
+        "data": {
+          "code": "Code"
+        }
+      },
+      "system": {
+        "title": "Choose the system",
+        "data": {
+          "system_id": "System"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Log in to ADT Control again",
+        "description": "The password for {username} was refused, or ADT Control no longer trusts Home Assistant. A new code may be sent.",
+        "data": {
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "ADT Control refused the username or password.",
+      "invalid_code": "That code was not accepted.",
+      "cannot_connect": "Could not reach control.adt.com.",
+      "unsupported_2fa": "This account only offers 2FA by authenticator app or WhatsApp, which this integration can't do yet.",
+      "unknown": "Unexpected error - see the log."
+    },
+    "abort": {
+      "already_configured": "This login is already set up.",
+      "reauth_successful": "Logged in again.",
+      "no_systems": "This login has no systems.",
+      "system_missing": "This login can no longer see the system that was set up. Remove the integration and add it again.",
+      "two_factor_interrupted": "The code was accepted, but ADT Control could not be reached to finish trusting Home Assistant. Start the setup again; a new code will be sent."
+    }
+  },
+  "exceptions": {
+    "invalid_auth": {
+      "message": "ADT Control refused the login, or Home Assistant is no longer a trusted device."
+    },
+    "cannot_connect": {
+      "message": "Could not reach control.adt.com: {error}"
+    },
+    "update_failed": {
+      "message": "Could not read the panel: {error}"
+    },
+    "command_refused": {
+      "message": "The panel did not take the command: {error}"
+    },
+    "command_unconfirmed": {
+      "message": "ADT Control did not confirm the command ({error}). Home Assistant will read the panel again in a few seconds."
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "push": {
+        "name": "Push connection"
+      }
+    }
+  }
+}

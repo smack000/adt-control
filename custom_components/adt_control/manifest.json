@@ -1,0 +1,17 @@
+{
+  "domain": "adt_control",
+  "name": "ADT Control",
+  "codeowners": [
+    "@smack000"
+  ],
+  "config_flow": true,
+  "documentation": "https://github.com/smack000/adt-control",
+  "integration_type": "hub",
+  "iot_class": "cloud_push",
+  "issue_tracker": "https://github.com/smack000/adt-control/issues",
+  "loggers": [
+    "custom_components.adt_control"
+  ],
+  "requirements": [],
+  "version": "0.1.0"
+}
