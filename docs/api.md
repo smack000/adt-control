@@ -119,13 +119,19 @@ re-login, and retry once.
 
 That was the **browser's** view (a page redirect). What an expired session answers to a
 `/web/api` call has **not been recorded**. What the integration does (after the
-2026-12-07 reviews):
+2026-12-07 and 2026-12-08 reviews):
 
-- **401, 403 or a redirect** on any call: log in again. Callers that hit one expired
-  session at the same time share one login.
-- **A command** in that case is **not re-sent blind**: the partition is read first, and
-  the command is sent again only if `desiredState` is not already the target. If the
-  fresh session rejects it too, it is reported as refused, with no further login.
+- **401, 403 or a redirect** on any call: first `GET /web/api/identities`. If that
+  answers, the session works and only this path refused: a read fails, a command is
+  reported as refused, and no password is posted. Otherwise log in again. Callers that
+  hit one expired session at the same time share one login.
+- **A command** after a re-login is **not re-sent blind**: the partition is read first,
+  and the command is sent again unless the panel is already settled in the target
+  state (`state` and `desiredState` both the target) with no active alarm. A disarm
+  cancels an alarm on a disarmed panel, so it always goes out then. If the fresh
+  session rejects it too, it is reported as refused, with no further login.
+- **The same reply after a re-login** keeps the session if `identities` still answers
+  (the path refuses); otherwise the session is dropped and the login back-off starts.
 - **409** means 2FA is required **only on a read**. A 409 to a POST is a refusal like
   any other 4xx; the next poll still detects lost trust.
 - **5xx or a non-JSON reply** is an outage, not an expiry: no re-login. A GET that answers

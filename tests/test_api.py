@@ -330,17 +330,38 @@ async def test_login_backoff_survives_a_new_client(
 # ---- round three
 
 
-async def test_command_rejected_twice_is_refused_with_one_login(
+async def test_command_refused_on_a_working_session_needs_no_login(
     fake: FakeAdt, base_url: str
 ) -> None:
-    """403 to the command, re-login, 403 again: refused, and no second login."""
+    """403 to the command while the session still answers: refused, no login."""
     client = await _trusted_client(fake, base_url)
     posts = fake.login_posts
     fake.command_status = 403
-    with pytest.raises(AdtCommandError, match="rejected again"):
-        await client.disarm(PARTITION_ID)
-    assert fake.login_posts == posts + 1
-    await client.session.close()
+    try:
+        with pytest.raises(AdtCommandError, match="refused"):
+            await client.disarm(PARTITION_ID)
+        assert fake.login_posts == posts
+    finally:
+        await client.session.close()
+
+
+async def test_command_rejected_twice_is_refused_with_one_login(
+    fake: FakeAdt, base_url: str
+) -> None:
+    """Session expired: re-login, then 403 again: refused, and no second login."""
+    client = await _trusted_client(fake, base_url)
+    posts = fake.login_posts
+    fake.expire_all = True
+    fake.command_status = 403
+    try:
+        with pytest.raises(AdtCommandError, match="rejected again"):
+            await client.disarm(PARTITION_ID)
+        assert fake.login_posts == posts + 1
+        # The fresh session still answers, so it is kept.
+        assert await client.get_partition(PARTITION_ID)
+        assert fake.login_posts == posts + 1
+    finally:
+        await client.session.close()
 
 
 async def test_command_409_is_not_lost_trust(fake: FakeAdt, base_url: str) -> None:

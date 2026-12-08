@@ -21,6 +21,7 @@ from .api import (
     AdtControlClient,
     AdtError,
     Partition,
+    PartitionState,
     Sensor,
     System,
 )
@@ -36,6 +37,13 @@ class AdtData:
     sensors: dict[str, Sensor] = field(default_factory=dict)
     # When control.adt.com last answered a full read.
     confirmed_at: datetime | None = None
+
+
+@dataclass(eq=False)
+class _InFlight:
+    """One arm/disarm call that has not been answered yet."""
+
+    target: PartitionState
 
 
 @dataclass
@@ -79,6 +87,9 @@ class AdtCoordinator(DataUpdateCoordinator[AdtData]):
         # cannot finish after it and publish the older state.
         self._io_lock = asyncio.Lock()
         self._follow_ups: list[CALLBACK_TYPE] = []
+        # Commands asked for and not yet answered, per partition, oldest first. Shown
+        # as arming/disarming at once, before the command waits for the lock.
+        self._in_flight: dict[str, list[_InFlight]] = {}
         self.push = PushListener(client, self.async_handle_push, self._push_status)
 
     @callback
@@ -119,15 +130,26 @@ class AdtCoordinator(DataUpdateCoordinator[AdtData]):
         LOGGER.debug("push for %s: event %s", message.device_id, message.event_type)
         await self.async_request_refresh()
 
+    def in_flight_target(self, partition_id: str) -> PartitionState | None:
+        """The newest unanswered command's target for the partition, if any."""
+        pending = self._in_flight.get(partition_id)
+        return pending[-1].target if pending else None
+
     async def async_command(
-        self, partition_id: str, command: Callable[[], Awaitable[Partition]]
+        self,
+        partition_id: str,
+        target: PartitionState,
+        command: Callable[[], Awaitable[Partition]],
     ) -> None:
         """Run an arm/disarm call, publish the partition it returns, then poll again.
 
         Raises unless the reply shows the panel took the command. When the outcome is
-        unknown (timeout, unreadable reply) the follow-up polls still run, so HA shows
-        what the panel actually did as soon as it can be read.
+        unknown (timeout, unreadable reply, the caller cancelled) the follow-up polls
+        still run, so HA shows what the panel actually did as soon as it can be read.
         """
+        entry = _InFlight(target)
+        self._in_flight.setdefault(partition_id, []).append(entry)
+        self.async_update_listeners()
         try:
             async with self._io_lock:
                 partition = await command()
@@ -156,19 +178,38 @@ class AdtCoordinator(DataUpdateCoordinator[AdtData]):
                 translation_key="cannot_connect",
                 translation_placeholders={"error": str(err)},
             ) from err
-
-        if self.data is not None and self.last_update_success:
-            self.async_set_updated_data(
-                replace(
-                    self.data,
-                    # confirmed_at stays: it dates the last full read, and the zones
-                    # were not read here.
-                    partitions={**self.data.partitions, partition_id: partition},
+        except BaseException:
+            # Cancelled (script restarted, HA stopping) - possibly after ADT took the
+            # command. Read the panel back as for any unknown outcome.
+            self._schedule_follow_ups()
+            raise
+        else:
+            # Published before the in-flight entry goes, so the entity never shows the
+            # pre-command state in between.
+            if self.data is not None and self.last_update_success:
+                self.async_set_updated_data(
+                    replace(
+                        self.data,
+                        # confirmed_at stays: it dates the last full read, and the
+                        # zones were not read here.
+                        partitions={**self.data.partitions, partition_id: partition},
+                    )
                 )
-            )
-        # After a failed poll the reply is not merged into the stale data (that would
-        # mark the zones current again); the follow-up polls read everything afresh.
-        self._schedule_follow_ups()
+            # After a failed poll the reply is not merged into the stale data (that
+            # would mark the zones current again); the follow-up polls read everything
+            # afresh.
+            self._schedule_follow_ups()
+        finally:
+            self._finish_in_flight(partition_id, entry)
+
+    @callback
+    def _finish_in_flight(self, partition_id: str, entry: _InFlight) -> None:
+        pending = self._in_flight.get(partition_id, [])
+        # By identity: two presses of the same button are two entries.
+        pending[:] = [e for e in pending if e is not entry]
+        if not pending:
+            self._in_flight.pop(partition_id, None)
+        self.async_update_listeners()
 
     @callback
     def _schedule_follow_ups(self) -> None:

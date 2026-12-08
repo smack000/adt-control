@@ -78,11 +78,17 @@ class AdtAlarmPanel(AdtEntity, AlarmControlPanelEntity):
             return None
         if p.has_active_alarm:
             return AlarmControlPanelState.TRIGGERED
-        if p.desired_state != p.state and p.desired_state in KNOWN_PARTITION_STATES:
-            if p.desired_state == PartitionState.DISARMED:
+        if p.state not in KNOWN_PARTITION_STATES:
+            return None
+        # A command sent from HA and not answered yet wins over the last read.
+        target = self.coordinator.in_flight_target(self.partition_id)
+        if target is None and p.desired_state in KNOWN_PARTITION_STATES:
+            target = PartitionState(p.desired_state)
+        if target is not None and target != p.state:
+            if target == PartitionState.DISARMED:
                 return AlarmControlPanelState.DISARMING
             return AlarmControlPanelState.ARMING
-        return STATE_MAP.get(p.state)  # IntEnum keys match plain ints
+        return STATE_MAP.get(PartitionState(p.state))
 
     @property
     def extra_state_attributes(self) -> dict[str, object]:
@@ -106,19 +112,25 @@ class AdtAlarmPanel(AdtEntity, AlarmControlPanelEntity):
         """Disarm."""
         client = self.coordinator.client
         await self.coordinator.async_command(
-            self.partition_id, lambda: client.disarm(self.partition_id)
+            self.partition_id,
+            PartitionState.DISARMED,
+            lambda: client.disarm(self.partition_id),
         )
 
     async def async_alarm_arm_away(self, code: str | None = None) -> None:
         """Arm away."""
         client = self.coordinator.client
         await self.coordinator.async_command(
-            self.partition_id, lambda: client.arm_away(self.partition_id)
+            self.partition_id,
+            PartitionState.ARMED_AWAY,
+            lambda: client.arm_away(self.partition_id),
         )
 
     async def async_alarm_arm_home(self, code: str | None = None) -> None:
         """Arm stay."""
         client = self.coordinator.client
         await self.coordinator.async_command(
-            self.partition_id, lambda: client.arm_stay(self.partition_id)
+            self.partition_id,
+            PartitionState.ARMED_STAY,
+            lambda: client.arm_stay(self.partition_id),
         )

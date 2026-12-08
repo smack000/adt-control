@@ -165,6 +165,10 @@ class _ReloggedIn(Exception):
     """Internal: a command's session had ended; logged in again, command NOT re-sent."""
 
 
+class _PathRefused(AdtConnectionError):
+    """Internal: a 401/403/redirect from one path while the session still works."""
+
+
 class _UnexpectedReply(AdtConnectionError):
     """A GET answered below 400 with something that is not JSON."""
 
@@ -586,6 +590,12 @@ class AdtControlClient:
         try:
             body = await self._call(method, path, json)
         except _SessionExpired as first:
+            # Only a dead session is worth a login. If the session still answers,
+            # this path refuses it: no password is posted and the session is kept.
+            if await self._session_alive():
+                raise _PathRefused(
+                    f"{method} {path} answered {first} on a working session"
+                ) from first
             _LOGGER.debug("%s %s answered %s; logging in again", method, path, first)
         except _UnexpectedReply:
             self._unexpected_replies += 1
@@ -607,13 +617,36 @@ class AdtControlClient:
             raise _ReloggedIn
         try:
             return await self._call(method, path, json)
-        except (_SessionExpired, _UnexpectedReply) as err:
+        except _SessionExpired as err:
+            if await self._session_alive():
+                raise _PathRefused(
+                    f"{method} {path} answered {err} on a fresh session"
+                ) from err
+            self._session_rejected()
+            raise AdtConnectionError(
+                f"{method} {path}: same reply after re-login"
+            ) from err
+        except _UnexpectedReply as err:
             # A fresh session that gets the same answer: the login did not help. Back
             # off before posting the password again.
             self._session_rejected()
             raise AdtConnectionError(
                 f"{method} {path}: same reply after re-login"
             ) from err
+
+    async def _session_alive(self) -> bool:
+        """Whether the session still answers, by reading the identities record.
+
+        One GET, no password. Anything but a good reply counts as dead, so an
+        expired session still logs in again as before.
+        """
+        if not self._logged_in:
+            return False
+        try:
+            await self._call("GET", "/web/api/identities")
+        except (_SessionExpired, AdtError):
+            return False
+        return True
 
     def _session_rejected(self) -> None:
         self._note_login_failure()
@@ -743,6 +776,8 @@ class AdtControlClient:
         path = f"/web/api/devices/partitions/{partition_id}/{action}"
         try:
             doc = await self._request("POST", path, json=body, resend=False)
+        except _PathRefused as err:
+            raise AdtCommandError(f"{action}: refused ({err})") from err
         except _ReloggedIn:
             # The session had ended (401/403/redirect). The one live case did not apply
             # the command, but check before sending it again rather than assume.
@@ -754,13 +789,22 @@ class AdtControlClient:
                 raise AdtCommandUnconfirmedError(
                     f"{action}: could not read the panel after re-login"
                 ) from err
-            if current.desired_state == target:
+            # Skip the re-send only when the panel is already settled in the target
+            # state. A disarm also cancels an active alarm on a disarmed panel, so it
+            # must still go out then.
+            if (
+                current.desired_state == target
+                and current.state == target
+                and not current.has_active_alarm
+            ):
                 return current
             try:
                 doc = await self._call("POST", path, body)
             except _SessionExpired as err:
                 # Rejected by a fresh session too: not allowed, and no further login.
-                self._session_rejected()
+                # The session is kept if it still answers: only this command refused.
+                if not await self._session_alive():
+                    self._session_rejected()
                 raise AdtCommandError(
                     f"{action}: rejected again after re-login ({err})"
                 ) from err
