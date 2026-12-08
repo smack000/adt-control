@@ -592,7 +592,9 @@ class AdtControlClient:
         except _SessionExpired as first:
             # Only a dead session is worth a login. If the session still answers,
             # this path refuses it: no password is posted and the session is kept.
-            if await self._session_alive():
+            # Unless another caller logged in since this request went out: then the
+            # 403 is the old session's, and the request is retried on the new one.
+            if self._generation == generation and await self._session_alive():
                 raise _PathRefused(
                     f"{method} {path} answered {first} on a working session"
                 ) from first
@@ -619,6 +621,9 @@ class AdtControlClient:
             return await self._call(method, path, json)
         except _SessionExpired as err:
             if await self._session_alive():
+                # The login did not help this path. Back off before the next
+                # login, so a flaky probe cannot post the password every call.
+                self._note_login_failure()
                 raise _PathRefused(
                     f"{method} {path} answered {err} on a fresh session"
                 ) from err
@@ -643,10 +648,14 @@ class AdtControlClient:
         if not self._logged_in:
             return False
         try:
-            await self._call("GET", "/web/api/identities")
-        except (_SessionExpired, AdtError):
+            doc = await self._call("GET", "/web/api/identities")
+            data = doc["data"]
+            res = data[0] if isinstance(data, list) else data
+            # Only this login's own identity counts: an empty or anonymous 200
+            # from a dead session must still lead to a login.
+            return str(res["id"]) == str(self.identity_id)
+        except (_SessionExpired, AdtError, KeyError, IndexError, TypeError):
             return False
-        return True
 
     def _session_rejected(self) -> None:
         self._note_login_failure()
@@ -803,7 +812,9 @@ class AdtControlClient:
             except _SessionExpired as err:
                 # Rejected by a fresh session too: not allowed, and no further login.
                 # The session is kept if it still answers: only this command refused.
-                if not await self._session_alive():
+                if await self._session_alive():
+                    self._note_login_failure()
+                else:
                     self._session_rejected()
                 raise AdtCommandError(
                     f"{action}: rejected again after re-login ({err})"

@@ -46,6 +46,16 @@ class ReviewFake(FakeAdt):
         self.desired: int | None = None
         # Every /web/api call answers 403, logins included (a dead account).
         self.api_forbidden = False
+        # An expired session's request on this path waits this long for its 403.
+        self.slow_403_tail: str | None = None
+        self.slow_403 = 0.0
+        self.slow_seen = asyncio.Event()
+        # An expired session's identities call answers 200 with another identity.
+        self.dead_identities_200 = False
+        # Paths a live session is refused with 403.
+        self.refuse_tails: set[str] = set()
+        # A live session's identities call answers with this status.
+        self.identities_status: int | None = None
 
     def _partition(self) -> dict[str, Any]:
         data = super()._partition()
@@ -56,17 +66,8 @@ class ReviewFake(FakeAdt):
 
     async def api(self, request: web.Request) -> web.Response:
         tail = request.match_info["tail"]
-        if self.api_forbidden:
-            return self._json({"errors": [{"detail": "Forbidden"}]}, status=403)
-        if (
-            self.token_status
-            and tail == "websockets/token"
-            and self._session(request) is not None
-        ):
-            self.api_paths.append(request.path)
-            return self._json(
-                {"errors": [{"detail": "NotAllowed"}]}, status=self.token_status
-            )
+        if (reply := await self._special_reply(request, tail)) is not None:
+            return reply
         if (
             self.command_delay
             and request.method == "POST"
@@ -77,6 +78,36 @@ class ReviewFake(FakeAdt):
             await asyncio.sleep(self.command_delay)
             return resp
         return await super().api(request)
+
+    async def _special_reply(
+        self, request: web.Request, tail: str
+    ) -> web.Response | None:
+        """A 403 or odd reply a test asked for; None to answer normally."""
+        sess = self._session(request)
+        forbidden = {"errors": [{"detail": "NotAllowed"}]}
+        refused = (
+            self.api_forbidden
+            or (sess is not None and tail in self.refuse_tails)
+            or (self.token_status and tail == "websockets/token" and sess is not None)
+        )
+        if refused:
+            status = (
+                self.token_status
+                if tail == "websockets/token" and self.token_status
+                else 403
+            )
+            return self._json(forbidden, status=status)
+        if sess is None and self.slow_403_tail and tail.startswith(self.slow_403_tail):
+            self.slow_403_tail = None
+            self.slow_seen.set()
+            await asyncio.sleep(self.slow_403)
+            return self._json(forbidden, status=403)
+        if sess is None and self.dead_identities_200 and tail == "identities":
+            # Someone, but not this login: a dead session must not pass.
+            return self._json({"data": [{"id": "anonymous"}]})
+        if sess is not None and self.identities_status and tail == "identities":
+            return self._json({"errors": []}, status=self.identities_status)
+        return None
 
 
 @pytest.fixture
@@ -490,3 +521,193 @@ async def test_same_command_twice_each_stays_until_answered(
         with pytest.raises(HomeAssistantError):
             await second
     assert hass.states.get(PANEL).state == AlarmControlPanelState.DISARMED
+
+
+# ---- second review (2026-12-08)
+
+
+async def test_command_in_flight_across_another_callers_relogin(
+    fake: ReviewFake, base_url: str
+) -> None:
+    """A disarm's 403 arrives after the push task logged in again: re-send, not refuse."""
+    client = await _trusted_client(fake, base_url)
+    fake.expire_all = True
+    fake.slow_403_tail = f"devices/partitions/{PARTITION_ID}/"
+    fake.slow_403 = 0.5
+    try:
+        cmd = asyncio.ensure_future(client.disarm(PARTITION_ID))
+        async with asyncio.timeout(5):
+            await fake.slow_seen.wait()
+        assert await client.get_websocket_endpoint()  # logs in again meanwhile
+        async with asyncio.timeout(5):
+            await cmd
+        assert [c[0] for c in fake.commands] == ["disarm"]
+    finally:
+        await client.session.close()
+
+
+async def test_read_in_flight_across_another_callers_relogin(
+    fake: ReviewFake, base_url: str
+) -> None:
+    client = await _trusted_client(fake, base_url)
+    fake.expire_all = True
+    fake.slow_403_tail = f"devices/partitions/{PARTITION_ID}"
+    fake.slow_403 = 0.5
+    try:
+        read = asyncio.ensure_future(client.get_partition(PARTITION_ID))
+        async with asyncio.timeout(5):
+            await fake.slow_seen.wait()
+        assert await client.get_websocket_endpoint()
+        async with asyncio.timeout(5):
+            assert (await read).id == PARTITION_ID
+    finally:
+        await client.session.close()
+
+
+async def test_dead_session_with_empty_identities_still_logs_in(
+    fake: ReviewFake, base_url: str
+) -> None:
+    """An expired session whose identities call answers 200 with no identity."""
+    client = await _trusted_client(fake, base_url)
+    fake.expire_all = True
+    fake.dead_identities_200 = True
+    try:
+        assert (await client.get_partition(PARTITION_ID)).id == PARTITION_ID
+    finally:
+        await client.session.close()
+
+
+async def test_probe_error_counts_as_dead(fake: ReviewFake, base_url: str) -> None:
+    """A 5xx from the identities probe is not proof the session works: log in."""
+    client = await _trusted_client(fake, base_url)
+    fake.refuse_tails = {"websockets/token"}
+    fake.identities_status = 500
+    posts = fake.login_posts
+    try:
+        with pytest.raises(AdtError):
+            await client.get_websocket_endpoint()
+        assert fake.login_posts == posts + 1
+    finally:
+        await client.session.close()
+
+
+async def test_flaky_probe_posts_the_password_once_per_back_off(
+    fake: ReviewFake, base_url: str
+) -> None:
+    """A refused path, and a probe that fails before each login: one post, then wait."""
+    client = await _trusted_client(fake, base_url)
+    fake.refuse_tails = {"websockets/token"}
+    posts = fake.login_posts
+    real_alive = client._session_alive
+    calls = 0
+
+    async def flaky_alive() -> bool:
+        nonlocal calls
+        calls += 1
+        return False if calls % 2 else await real_alive()
+
+    client._session_alive = flaky_alive  # type: ignore[method-assign]
+    try:
+        for _ in range(5):
+            with pytest.raises(AdtError):
+                await client.get_websocket_endpoint()
+        assert fake.login_posts == posts + 1
+    finally:
+        await client.session.close()
+
+
+@pytest.mark.parametrize("command", [False, True])
+async def test_login_that_does_not_help_drops_the_session(
+    fake: ReviewFake, base_url: str, command: bool
+) -> None:
+    """403 before and after a login, and the probe fails both times: the session is
+    dropped and the back-off stops the next login."""
+    client = await _trusted_client(fake, base_url)
+    path = f"devices/partitions/{PARTITION_ID}"
+    fake.refuse_tails = {f"{path}/disarm"} if command else {path}
+
+    async def dead() -> bool:
+        return False
+
+    client._session_alive = dead  # type: ignore[method-assign]
+    posts = fake.login_posts
+    try:
+        for _ in range(3):
+            with pytest.raises(AdtError):
+                if command:
+                    await client.disarm(PARTITION_ID)
+                else:
+                    await client.get_partition(PARTITION_ID)
+        assert fake.login_posts == posts + 1
+        assert not client._logged_in
+    finally:
+        await client.session.close()
+
+
+@pytest.mark.usefixtures("patch_create_client")
+async def test_refused_command_still_polls_again(
+    hass: HomeAssistant, fake: ReviewFake
+) -> None:
+    entry = await _setup(hass)
+    fake.command_status = 403
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(
+            "alarm_control_panel", "alarm_disarm", {"entity_id": PANEL}, blocking=True
+        )
+    assert entry.runtime_data.coordinator._follow_ups
+
+
+async def _hold_command(hass, fake, coordinator, target, send):
+    fake.command_delay = 5
+    task = hass.async_create_task(coordinator.async_command(PARTITION_ID, target, send))
+    async with asyncio.timeout(5):
+        await fake.command_started.wait()
+    return task
+
+
+@pytest.mark.usefixtures("patch_create_client")
+async def test_alarm_shows_over_a_command_in_flight(
+    hass: HomeAssistant, fake: ReviewFake
+) -> None:
+    entry = await _setup(hass)
+    coordinator = entry.runtime_data.coordinator
+    fake.partition_state = 1
+    fake.active_alarm = True
+    await coordinator.async_refresh()
+    task = await _hold_command(
+        hass,
+        fake,
+        coordinator,
+        PartitionState.ARMED_AWAY,
+        lambda: coordinator.client.arm_away(PARTITION_ID),
+    )
+    try:
+        assert hass.states.get(PANEL).state == AlarmControlPanelState.TRIGGERED
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.usefixtures("patch_create_client")
+async def test_command_in_flight_beats_the_clouds_desired_state(
+    hass: HomeAssistant, fake: ReviewFake
+) -> None:
+    """The cloud is arming; a disarm sent from HA shows until ADT answers."""
+    entry = await _setup(hass)
+    coordinator = entry.runtime_data.coordinator
+    fake.partition_state = 3
+    fake.desired = 1
+    await coordinator.async_refresh()
+    assert hass.states.get(PANEL).state == AlarmControlPanelState.DISARMING
+    task = await _hold_command(
+        hass,
+        fake,
+        coordinator,
+        PartitionState.ARMED_AWAY,
+        lambda: coordinator.client.arm_away(PARTITION_ID),
+    )
+    try:
+        assert hass.states.get(PANEL).state == AlarmControlPanelState.ARMED_AWAY
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
