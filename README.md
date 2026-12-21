@@ -15,6 +15,13 @@ portal's web app calls. Notes on every endpoint, and how each was found, are in
 - **Push updates**: the integration listens on ADT Control's websocket
   (`webskt.alarm.com`) and reads the changed state at once. It also polls every 60 s.
   A diagnostic **Push connection** sensor shows whether push is up.
+- **Quick door opens**: the panel reports a door or window opened and shut within
+  about 30 s as one "Opened/Closed" event after the close, and ADT's zone state never
+  shows it open. Such a zone shows **open for 1 second** when that event arrives, so a
+  "door opened" automation still fires, though late and too briefly for a `for:` delay.
+- **Opened / Closed from push win**: ADT's zone state can lag its own push by up to
+  about 20 s. A door or window shows what the push said until a read catches up (at
+  most 60 s).
 
 If a read from ADT Control fails, the zones go **unavailable** and the alarm panel shows
 **unknown** until the next good read: a state that may be out of date is worse than none.
@@ -36,8 +43,9 @@ log in again and sends a new code.
 ## Caveats
 
 - Unofficial. ADT can change the portal and break this at any time.
-- Open/active sensor states (`2`, `4`) follow Alarm.com's numbering and have not yet
-  been seen live; each zone shows its raw `adt_state` attribute so this can be checked.
+- Open (`2`) has been seen live on a door; active (`4`, motion) follows Alarm.com's
+  numbering and has not yet been seen. Each zone shows its raw `adt_state` attribute so
+  this can be checked.
   A value the integration doesn't know shows as unknown (and is logged once), never as
   closed or clear.
 - What ADT Control answers to a **wrong password** has not been recorded. Any login that

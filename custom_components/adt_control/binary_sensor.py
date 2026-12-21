@@ -20,9 +20,9 @@ PARALLEL_UPDATES = 0
 # Fobs, keypads and the image sensor have no open/active state worth showing.
 SKIPPED_TYPES = {SensorType.PANIC, SensorType.KEYPAD, SensorType.IMAGE_SENSOR}
 
-# Only CLOSED (1) and IDLE (3) have been seen live; OPEN (2), ACTIVE (4) and the water
-# states are Alarm.com's enum. Both sides are listed explicitly: any other value shows
-# as unknown, never as "closed / clear". TODO: confirm with a door opened while polling.
+# CLOSED (1), OPEN (2, 2026-12-21) and IDLE (3) have been seen live; ACTIVE (4) and the
+# water states are Alarm.com's enum. Both sides are listed explicitly: any other value shows
+# as unknown, never as "closed / clear". TODO: confirm ACTIVE with a motion zone.
 ON_STATES = {SensorState.OPEN, SensorState.ACTIVE, SensorState.WET}
 OFF_STATES = {SensorState.CLOSED, SensorState.IDLE, SensorState.DRY}
 

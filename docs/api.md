@@ -205,7 +205,8 @@ Key attributes: `description`, `deviceType`, `state`, `openClosedStatus`, `displ
 | 19 | glass break | Basement Glass Break |
 | 91 | image sensor | Back Entry |
 
-`state` seen: `1` = closed/OK, `3` = idle (motion). TODO: capture open/active values by
+`state` seen: `1` = closed/OK, `2` = open (a door held open, 2026-12-21), `3` = idle
+(motion). TODO: capture the active (motion) value by
 opening a door while polling.
 
 ## Command endpoints
@@ -295,8 +296,22 @@ From `chunk.8c47…` (`retrieveToken` / `socketConnect` / `handleMessage`):
 | 238 | AlarmCancelled | alarm banner |
 | 17 | AuxiliaryPanic | alarm banner |
 
+Also seen live (2026-12-21): `100` OpenedClosed, `7` Tamper, `29` EndOfTampering.
+
 The web app itself, on most messages, just re-fetches the model over REST; doing the same
-(message → refresh that device) is the simplest correct client.
+(message → refresh that device) is the simplest correct client, with two exceptions
+found live on 2026-12-21:
+
+- **A quick open is one event.** A door opened and shut within the panel's reporting
+  window (opens of 30 s and less) arrives as a single `EventType 100` after the close:
+  `{"EventDateUtc":"...","UnitId":...,"DeviceId":2,"EventType":100,"EventValue":0.0,
+  "CorrelatedId":null,"QstringForExtraData":null,"DeviceType":1}`. `devices/sensors`
+  reads closed throughout. Longer opens arrive as `15` Opened then `0` Closed.
+- **REST lags the push.** After a `0` Closed push at 12:11:46.985, a read 0.1 s later
+  still returned open; it was correct by 18 s later.
+
+The integration shows a `100` as open for 1 s, and holds a pushed Opened/Closed until a
+read started 20 s or more after the push agrees (at most 60 s).
 
 ## Open questions
 
@@ -305,5 +320,6 @@ The web app itself, on most messages, just re-fetches the model over REST; doing
 3. Session timeout and whether `KeepAlive.aspx` extends it. Also **what an expired
    session answers to a `/web/api` call** (401? 403? 302? 200 HTML?) and what a
    **wrong password** answers at `login.asp`: both are handled by inference today.
-4. Sensor open/active `state` values (open a door / walk past a motion while polling).
+4. Sensor active `state` value (walk past a motion while polling). Open = `2`, seen
+   2026-12-21.
 5. `armStay` and scene execution, not exercised.
