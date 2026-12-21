@@ -24,3 +24,16 @@ SCAN_INTERVAL = timedelta(seconds=60)
 # already carries the new state; these catch the end of the exit delay or a panel
 # that refused late.
 COMMAND_FOLLOW_UP_DELAYS = (5, 30, 90)
+
+# Push EventType for a zone opened and shut again before the panel reported the open.
+# It arrives after the close, and devices/sensors reads "closed" throughout (seen live
+# 2026-12-21: every open of a few seconds), so a refresh never shows it.
+EVENT_OPENED_CLOSED = 100
+# Seconds such a zone shows as open, so "door opened" automations still fire.
+OPENED_CLOSED_PULSE = 1.0
+EVENT_OPENED = 15
+EVENT_CLOSED = 0
+# The read right after an Opened/Closed push can still return the old state (seen live
+# 2026-12-21: a Closed push, then "open" from a read 0.1 s later, for up to 18 s). The
+# pushed state is shown until a read agrees, for at most this many seconds.
+PUSHED_STATE_HOLD = 60.0
