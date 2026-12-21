@@ -1,0 +1,4 @@
+# Keep every text file LF in the working copy on all machines, including Windows with
+# core.autocrlf=true: files are copied from a checkout straight onto the Home Assistant
+# host, and a CRLF copy there no longer matches the release.
+* text=auto eol=lf
