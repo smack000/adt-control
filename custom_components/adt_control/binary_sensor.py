@@ -94,18 +94,23 @@ class AdtZone(AdtEntity, BinarySensorEntity):
     def is_on(self) -> bool | None:
         """Open, active or wet."""
         s = self.sensor
-        if s is None or s.state is None:
+        if s is None:
             return None
-        if s.state in ON_STATES:
+        if self.coordinator.is_pulsing(self.sensor_id):
+            # Opened and shut faster than the panel reported; REST still says closed.
             return True
-        if s.state in OFF_STATES:
+        # A push that said open/closed wins until a read catches up with it.
+        state = self.coordinator.pushed_state(self.sensor_id) or s.state
+        if state in ON_STATES:
+            return True
+        if state in OFF_STATES:
             return False
-        if s.state and s.state not in self._warned_states:
-            self._warned_states.add(s.state)
+        if state and state not in self._warned_states:
+            self._warned_states.add(state)
             LOGGER.warning(
                 "%s reports state %s, which this integration does not know; showing unknown",
                 s.name,
-                s.state,
+                state,
             )
         return None
 

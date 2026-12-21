@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from homeassistant.components.alarm_control_panel import AlarmControlPanelState
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
 import pytest
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.adt_control.const import (
     CONF_SYSTEM_ID,
     CONF_TRUST_COOKIE,
     DOMAIN,
 )
+from custom_components.adt_control.websocket import PushMessage
 
 from .fake_adt import CODE, PASSWORD, SYSTEM_ID, UNIT, USERNAME, FakeAdt
 
@@ -207,6 +212,101 @@ async def test_push_sensor_present(hass: HomeAssistant, fake: FakeAdt) -> None:
         hass.states.get("binary_sensor.test_owner_s_system_push_connection").state
         == "off"
     )
+
+
+async def test_opened_closed_push_shows_a_brief_open(
+    hass: HomeAssistant, fake: FakeAdt
+) -> None:
+    """A quick open is one OpenedClosed push; REST never shows it open, so HA must.
+
+    Seen live 2026-12-21: the panel reports a door opened and shut within seconds as a
+    single EventType 100, after the close, and devices/sensors reads "closed" throughout.
+    """
+    entry = await _setup(hass, fake)
+    door = "binary_sensor.test_owner_s_system_front_door"
+    seen: list[str] = []
+    hass.bus.async_listen(
+        "state_changed",
+        lambda e: (
+            seen.append(e.data["new_state"].state)
+            if e.data["entity_id"] == door
+            else None
+        ),
+    )
+    raw = {"UnitId": UNIT, "DeviceId": 1, "EventType": 100, "DeviceType": 1}
+    msg = PushMessage(device_id=f"{UNIT}-1", event_type=100, raw=raw)
+
+    await entry.runtime_data.coordinator.async_handle_push(msg)
+    await hass.async_block_till_done()
+    assert hass.states.get(door).state == "on"
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+    await hass.async_block_till_done()
+    assert hass.states.get(door).state == "off"
+    assert seen == ["on", "off"]
+
+    # A push for an unknown device changes nothing.
+    stray = PushMessage(device_id=f"{UNIT}-9999", event_type=100, raw=raw)
+    await entry.runtime_data.coordinator.async_handle_push(stray)
+    await hass.async_block_till_done()
+    assert hass.states.get(door).state == "off"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_opened_and_closed_push_win_over_a_lagging_read(
+    hass: HomeAssistant, fake: FakeAdt
+) -> None:
+    """The read right after a push can still return the old state; the push wins.
+
+    Seen live 2026-12-21: the Garage Door's Closed push at 12:11:46.985, a read 0.1 s
+    later still said open, and HA showed it closed only 18 s later on another read.
+    """
+    entry = await _setup(hass, fake)
+    coordinator = entry.runtime_data.coordinator
+    door = "binary_sensor.test_owner_s_system_front_door"
+
+    def push(event: int) -> PushMessage:
+        return PushMessage(device_id=f"{UNIT}-1", event_type=event, raw={})
+
+    # Opened, but ADT's REST state still says closed.
+    await coordinator.async_handle_push(push(15))
+    await hass.async_block_till_done()
+    assert hass.states.get(door).state == "on"
+
+    # REST catches up; then Closed arrives while REST still says open.
+    fake.sensor_overrides[f"{UNIT}-1"] = 2
+    await coordinator.async_refresh()
+    await coordinator.async_handle_push(push(0))
+    await hass.async_block_till_done()
+    assert hass.states.get(door).state == "off"
+
+    # Still lagging on the next poll: the push still wins.
+    await coordinator.async_refresh()
+    assert hass.states.get(door).state == "off"
+
+    # REST never catches up: after the hold, REST is believed again.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
+    await hass.async_block_till_done()
+    assert hass.states.get(door).state == "on"
+
+    # Once REST agrees with a push, a later REST change shows at once.
+    fake.sensor_overrides[f"{UNIT}-1"] = 1
+    await coordinator.async_handle_push(push(0))
+    await coordinator.async_refresh()  # the read agrees
+    assert hass.states.get(door).state == "off"
+    fake.sensor_overrides[f"{UNIT}-1"] = 2
+    await coordinator.async_refresh()
+    assert hass.states.get(door).state == "on"
+
+    # Opened/Closed/OpenedClosed are door-and-window events; a motion zone ignores them.
+    motion = "binary_sensor.test_owner_s_system_back_motion"
+    for event in (15, 100):
+        await coordinator.async_handle_push(
+            PushMessage(device_id=f"{UNIT}-7", event_type=event, raw={})
+        )
+        await hass.async_block_till_done()
+        assert hass.states.get(motion).state == "off"
+    assert await hass.config_entries.async_unload(entry.entry_id)
 
 
 # ---- round two
