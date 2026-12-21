@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import json
 
 from homeassistant.components.alarm_control_panel import AlarmControlPanelState
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
@@ -214,42 +215,157 @@ async def test_push_sensor_present(hass: HomeAssistant, fake: FakeAdt) -> None:
     )
 
 
-async def test_opened_closed_push_shows_a_brief_open(
-    hass: HomeAssistant, fake: FakeAdt
-) -> None:
-    """A quick open is one OpenedClosed push; REST never shows it open, so HA must.
+def door_event(device: int, event: int | None) -> PushMessage:
+    """A push frame shaped like the live ones (2026-12-21), through the real parser."""
+    frame = {
+        "EventDateUtc": "2026-12-21T17:47:24.117Z",
+        "UnitId": int(UNIT),
+        "DeviceId": device,
+        "EventValue": 0.0,
+        "CorrelatedId": None,
+        "QstringForExtraData": None,
+        "DeviceType": 1,
+    }
+    if event is not None:
+        frame["EventType"] = event
+    msg = PushMessage.parse(json.dumps(frame))
+    assert msg is not None
+    return msg
 
-    Seen live 2026-12-21: the panel reports a door opened and shut within seconds as a
-    single EventType 100, after the close, and devices/sensors reads "closed" throughout.
-    """
-    entry = await _setup(hass, fake)
-    door = "binary_sensor.test_owner_s_system_front_door"
+
+def watch(hass: HomeAssistant, entity_id: str) -> list[str]:
+    """Every state the entity is written with, in order."""
     seen: list[str] = []
     hass.bus.async_listen(
         "state_changed",
         lambda e: (
             seen.append(e.data["new_state"].state)
-            if e.data["entity_id"] == door
+            if e.data["entity_id"] == entity_id
             else None
         ),
     )
-    raw = {"UnitId": UNIT, "DeviceId": 1, "EventType": 100, "DeviceType": 1}
-    msg = PushMessage(device_id=f"{UNIT}-1", event_type=100, raw=raw)
+    return seen
 
-    await entry.runtime_data.coordinator.async_handle_push(msg)
-    await hass.async_block_till_done()
-    assert hass.states.get(door).state == "on"
 
-    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+def later(hass: HomeAssistant, seconds: float) -> None:
+    """Fire the timers due within ``seconds``."""
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=seconds))
+
+
+def settle(coordinator, sensor_id: str) -> None:
+    """Age a hold past PUSHED_STATE_SETTLE, as if the push came 30 s ago."""
+    coordinator._pushed[sensor_id].set_at -= 30
+
+
+DOOR = "binary_sensor.test_owner_s_system_front_door"
+
+
+async def test_opened_closed_push_shows_a_brief_open(
+    hass: HomeAssistant, fake: FakeAdt
+) -> None:
+    """A quick open is one OpenedClosed push; REST never shows it open, so HA must.
+
+    Seen live 2026-12-21: the panel reports a door opened and shut within 30 s as a
+    single EventType 100, after the close, and devices/sensors reads "closed" throughout.
+    """
+    entry = await _setup(hass, fake)
+    coordinator = entry.runtime_data.coordinator
+    seen = watch(hass, DOOR)
+
+    await coordinator.async_handle_push(door_event(1, 100))
     await hass.async_block_till_done()
-    assert hass.states.get(door).state == "off"
+    assert hass.states.get(DOOR).state == "on"
+
+    # Still open after the read the push started; closed soon after the 1 s pulse.
+    later(hass, 1.5)
+    await hass.async_block_till_done()
+    assert hass.states.get(DOOR).state == "off"
     assert seen == ["on", "off"]
 
-    # A push for an unknown device changes nothing.
-    stray = PushMessage(device_id=f"{UNIT}-9999", event_type=100, raw=raw)
-    await entry.runtime_data.coordinator.async_handle_push(stray)
+    # A second quick open during the pulse extends it: one on/off pair, no flicker.
+    seen.clear()
+    await coordinator.async_handle_push(door_event(1, 100))
     await hass.async_block_till_done()
-    assert hass.states.get(door).state == "off"
+    await coordinator.async_handle_push(door_event(1, 100))
+    await hass.async_block_till_done()
+    later(hass, 5)
+    await hass.async_block_till_done()
+    assert seen == ["on", "off"]
+
+    # A Closed push during the pulse ends it at once.
+    seen.clear()
+    await coordinator.async_handle_push(door_event(1, 100))
+    await hass.async_block_till_done()
+    await coordinator.async_handle_push(door_event(1, 0))
+    await hass.async_block_till_done()
+    assert seen == ["on", "off"]
+
+    # Unknown device, no event type, a motion zone, or a monitoring event: nothing set.
+    monitoring = PushMessage.parse(
+        json.dumps(
+            {"UnitId": int(UNIT), "DeviceId": 2, "EventType": 0, "CorrelatedEventId": 5}
+        )
+    )
+    for stray, sid in (
+        (door_event(9999, 100), f"{UNIT}-9999"),
+        (door_event(1, None), f"{UNIT}-1"),
+        (door_event(7, 15), f"{UNIT}-7"),
+        (door_event(7, 100), f"{UNIT}-7"),
+        (monitoring, f"{UNIT}-2"),
+    ):
+        if hold := coordinator._pushed.pop(sid, None):
+            hold.cancel()
+        await coordinator.async_handle_push(stray)
+        await hass.async_block_till_done()
+        assert not coordinator.is_pulsing(sid), stray
+        assert coordinator.pushed_state(sid) is None, stray
+    assert (
+        hass.states.get("binary_sensor.test_owner_s_system_back_motion").state == "off"
+    )
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_opened_closed_while_shown_open_has_no_off_edge(
+    hass: HomeAssistant, fake: FakeAdt
+) -> None:
+    """OpenedClosed on a zone shown open: it stays on through the pulse, then goes off."""
+    entry = await _setup(hass, fake)
+    coordinator = entry.runtime_data.coordinator
+    fake.sensor_overrides[f"{UNIT}-1"] = 2
+    await coordinator.async_refresh()
+    assert hass.states.get(DOOR).state == "on"
+    seen = watch(hass, DOOR)
+    await coordinator.async_handle_push(door_event(1, 100))
+    await hass.async_block_till_done()
+    later(hass, 5)
+    await hass.async_block_till_done()
+    assert seen == ["off"]
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_a_read_started_before_a_push_does_not_end_its_hold(
+    hass: HomeAssistant, fake: FakeAdt
+) -> None:
+    """A read that got "closed" before the Closed push arrived proves nothing about it."""
+    entry = await _setup(hass, fake)
+    coordinator = entry.runtime_data.coordinator
+    real_get_sensors = coordinator.client.get_sensors
+
+    async def push_during_read(ids):
+        result = await real_get_sensors(ids)  # reads "closed"
+        await coordinator.async_handle_push(door_event(1, 0))
+        settle(coordinator, f"{UNIT}-1")  # even an old enough hold
+        return result
+
+    coordinator.client.get_sensors = push_during_read
+    await coordinator.async_refresh()
+    coordinator.client.get_sensors = real_get_sensors
+    assert coordinator.pushed_state(f"{UNIT}-1") is not None
+
+    # A later read still lagging at "open" does not override the Closed push.
+    fake.sensor_overrides[f"{UNIT}-1"] = 2
+    await coordinator.async_refresh()
+    assert hass.states.get(DOOR).state == "off"
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
@@ -263,50 +379,94 @@ async def test_opened_and_closed_push_win_over_a_lagging_read(
     """
     entry = await _setup(hass, fake)
     coordinator = entry.runtime_data.coordinator
-    door = "binary_sensor.test_owner_s_system_front_door"
-
-    def push(event: int) -> PushMessage:
-        return PushMessage(device_id=f"{UNIT}-1", event_type=event, raw={})
+    sid = f"{UNIT}-1"
 
     # Opened, but ADT's REST state still says closed.
-    await coordinator.async_handle_push(push(15))
+    await coordinator.async_handle_push(door_event(1, 15))
     await hass.async_block_till_done()
-    assert hass.states.get(door).state == "on"
+    assert hass.states.get(DOOR).state == "on"
 
-    # REST catches up; then Closed arrives while REST still says open.
-    fake.sensor_overrides[f"{UNIT}-1"] = 2
-    await coordinator.async_refresh()
-    await coordinator.async_handle_push(push(0))
+    # Closed arrives while REST still says open: the push wins, poll after poll.
+    fake.sensor_overrides[sid] = 2
+    await coordinator.async_handle_push(door_event(1, 0))
     await hass.async_block_till_done()
-    assert hass.states.get(door).state == "off"
-
-    # Still lagging on the next poll: the push still wins.
+    assert hass.states.get(DOOR).state == "off"
     await coordinator.async_refresh()
-    assert hass.states.get(door).state == "off"
+    assert hass.states.get(DOOR).state == "off"
 
-    # REST never catches up: after the hold, REST is believed again.
-    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
-    await hass.async_block_till_done()
-    assert hass.states.get(door).state == "on"
-
-    # Once REST agrees with a push, a later REST change shows at once.
-    fake.sensor_overrides[f"{UNIT}-1"] = 1
-    await coordinator.async_handle_push(push(0))
-    await coordinator.async_refresh()  # the read agrees
-    assert hass.states.get(door).state == "off"
-    fake.sensor_overrides[f"{UNIT}-1"] = 2
+    # A read that agrees within the settle time does not end the hold yet: one that
+    # agrees after it does, and from then on REST is believed.
+    fake.sensor_overrides[sid] = 1
     await coordinator.async_refresh()
-    assert hass.states.get(door).state == "on"
-
-    # Opened/Closed/OpenedClosed are door-and-window events; a motion zone ignores them.
-    motion = "binary_sensor.test_owner_s_system_back_motion"
-    for event in (15, 100):
-        await coordinator.async_handle_push(
-            PushMessage(device_id=f"{UNIT}-7", event_type=event, raw={})
-        )
-        await hass.async_block_till_done()
-        assert hass.states.get(motion).state == "off"
+    assert coordinator.pushed_state(sid) is not None
+    settle(coordinator, sid)
+    await coordinator.async_refresh()
+    assert coordinator.pushed_state(sid) is None
+    fake.sensor_overrides[sid] = 2
+    await coordinator.async_refresh()
+    assert hass.states.get(DOOR).state == "on"
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_hold_expiry_waits_for_a_fresh_read(
+    hass: HomeAssistant, fake: FakeAdt
+) -> None:
+    """At expiry the hold stays until a new read: never a flip to the stale read."""
+    entry = await _setup(hass, fake)
+    coordinator = entry.runtime_data.coordinator
+    sid = f"{UNIT}-1"
+    fake.sensor_overrides[sid] = 2  # REST lagging at open
+    await coordinator.async_refresh()
+    seen = watch(hass, DOOR)
+    await coordinator.async_handle_push(door_event(1, 0))
+    await hass.async_block_till_done()
+    assert hass.states.get(DOOR).state == "off"
+
+    # REST catches up, and no read happens before the hold's expiry fires (reads are
+    # held back here: moving the clock this far would also time out the fake's HTTP).
+    fake.sensor_overrides[sid] = 1
+    real_refresh = coordinator.async_request_refresh
+
+    async def no_read() -> None:
+        return None
+
+    coordinator.async_request_refresh = no_read
+    for seconds in (21, 40, 61):
+        later(hass, seconds)
+        await hass.async_block_till_done()
+    coordinator.async_request_refresh = real_refresh
+    assert coordinator._pushed[sid].expired
+    assert hass.states.get(DOOR).state == "off"
+    # The next read ends it, with the fresh state.
+    await coordinator.async_refresh()
+    assert coordinator.pushed_state(sid) is None
+    assert "on" not in seen
+    assert hass.states.get(DOOR).state == "off"
+
+    # REST never catches up: after expiry the next read is believed.
+    await coordinator.async_handle_push(door_event(1, 0))
+    fake.sensor_overrides[sid] = 2
+    coordinator._pushed[sid].expired = True
+    await coordinator.async_refresh()
+    assert coordinator.pushed_state(sid) is None
+    assert hass.states.get(DOOR).state == "on"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_unload_with_pulse_and_hold_pending(
+    hass: HomeAssistant, fake: FakeAdt
+) -> None:
+    """Unloading cancels the pulse, the hold's reads and its expiry."""
+    entry = await _setup(hass, fake)
+    coordinator = entry.runtime_data.coordinator
+    await coordinator.async_handle_push(door_event(1, 100))
+    await hass.async_block_till_done()
+    assert coordinator.is_pulsing(f"{UNIT}-1")
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert not coordinator._pulses
+    assert not coordinator._pushed
+    later(hass, 120)
+    await hass.async_block_till_done()
 
 
 # ---- round two
