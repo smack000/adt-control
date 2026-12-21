@@ -27,13 +27,17 @@ COMMAND_FOLLOW_UP_DELAYS = (5, 30, 90)
 
 # Push EventType for a zone opened and shut again before the panel reported the open.
 # It arrives after the close, and devices/sensors reads "closed" throughout (seen live
-# 2026-12-21: every open of a few seconds), so a refresh never shows it.
+# 2026-12-21 for opens of 30 s and less), so a refresh never shows it.
 EVENT_OPENED_CLOSED = 100
 # Seconds such a zone shows as open, so "door opened" automations still fire.
 OPENED_CLOSED_PULSE = 1.0
 EVENT_OPENED = 15
 EVENT_CLOSED = 0
 # The read right after an Opened/Closed push can still return the old state (seen live
-# 2026-12-21: a Closed push, then "open" from a read 0.1 s later, for up to 18 s). The
-# pushed state is shown until a read agrees, for at most this many seconds.
+# 2026-12-21: a Closed push, then "open" from a read 0.1 s later, for 18 s). The pushed
+# state is shown until a read started at least PUSHED_STATE_SETTLE seconds after the
+# push agrees with it, or the first read after PUSHED_STATE_HOLD seconds. Extra reads
+# at PUSHED_STATE_READS seconds let it end by agreement.
+PUSHED_STATE_SETTLE = 20.0
+PUSHED_STATE_READS = (21, 40)
 PUSHED_STATE_HOLD = 60.0

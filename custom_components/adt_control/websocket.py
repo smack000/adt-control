@@ -52,6 +52,15 @@ class PushMessage:
     event_type: int | None
     raw: dict[str, Any]
 
+    @property
+    def is_device_event(self) -> bool:
+        """An ``event`` message (a device's own event), not a ``monitoringEvent``.
+
+        Both carry ``EventType``; only an event has ``EventDateUtc`` (seen live on every
+        door event, 2026-12-21) and only a monitoring event has ``CorrelatedEventId``.
+        """
+        return "EventDateUtc" in self.raw and "CorrelatedEventId" not in self.raw
+
     @classmethod
     def parse(cls, text: str) -> PushMessage | None:
         """Parse a frame; None if it is not a device message."""
