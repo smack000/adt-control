@@ -65,10 +65,9 @@ class _Hold:
     """A pushed open/closed state shown ahead of the reads, and its timers."""
 
     state: SensorState
-    # loop.time() when the push arrived.
+    # loop.time() when the push arrived. A read that completes PUSHED_STATE_HOLD
+    # seconds after it ends the hold, whatever it says.
     set_at: float
-    # Past PUSHED_STATE_HOLD: the next read ends it, whatever it says.
-    expired: bool = False
     timers: list[CALLBACK_TYPE] = field(default_factory=list)
 
     def cancel(self) -> None:
@@ -132,6 +131,9 @@ class AdtCoordinator(DataUpdateCoordinator[AdtData]):
         # Open/closed from an Opened/Closed push, shown until a read catches up with
         # it or the first read after it expires.
         self._pushed: dict[str, _Hold] = {}
+        # Reads asked for by pushes and holds; see _request_read.
+        self._read_task: asyncio.Task[None] | None = None
+        self._read_again = False
         # Commands asked for and not yet answered, per partition, oldest first. Shown
         # as arming/disarming at once, before the command waits for the lock.
         self._in_flight: dict[str, list[_InFlight]] = {}
@@ -176,7 +178,8 @@ class AdtCoordinator(DataUpdateCoordinator[AdtData]):
                 # happens to match (open, shut, open again within the lag).
                 and started - hold.set_at >= PUSHED_STATE_SETTLE
             )
-            if caught_up or hold.expired:
+            expired = self.hass.loop.time() - hold.set_at >= PUSHED_STATE_HOLD
+            if caught_up or expired:
                 # From here on the reads are believed again. An expired hold ends here,
                 # on a fresh read, never on the stale one it was covering.
                 hold.cancel()
@@ -190,8 +193,8 @@ class AdtCoordinator(DataUpdateCoordinator[AdtData]):
 
         The portal does the same - most of its websocket handlers just reload the
         model. The refresh debouncer runs the first one at once and folds a burst
-        (door open then close) into one more read 10 s later. The read runs as its own
-        task, so the next push message is handled without waiting for it.
+        (door open then close) into reads that run one after another; see
+        _request_read. The next push message is handled without waiting for them.
         """
         sensor_id, event = message.device_id, message.event_type
         LOGGER.debug("push for %s: event %s", sensor_id, event)
@@ -205,10 +208,26 @@ class AdtCoordinator(DataUpdateCoordinator[AdtData]):
                 pulse()
             # Once, after both are set: no off-then-on edge in between.
             self.async_update_listeners()
-        # Entry-owned, so unloading the entry cancels it.
-        self.config_entry.async_create_task(
-            self.hass, self.async_request_refresh(), "adt_control push refresh"
-        )
+        self._request_read()
+
+    @callback
+    def _request_read(self) -> None:
+        """Make sure a read starts after now; a burst of requests shares one.
+
+        Not the refresh debouncer: it drops a request made while a read is running
+        ("any call is good"), and that read may have started before the push.
+        """
+        self._read_again = True
+        if self._read_task is None or self._read_task.done():
+            # A background task, so unloading the entry cancels it.
+            self._read_task = self.config_entry.async_create_background_task(
+                self.hass, self._run_reads(), "adt_control push read"
+            )
+
+    async def _run_reads(self) -> None:
+        while self._read_again:
+            self._read_again = False
+            await self.async_refresh()
 
     def _is_contact(self, sensor_id: str) -> bool:
         """Open/closed events only make sense for a door or window zone we know."""
@@ -233,21 +252,13 @@ class AdtCoordinator(DataUpdateCoordinator[AdtData]):
 
         @callback
         def _read(_now: object) -> None:
-            # Entry-owned, so unloading the entry cancels it.
-            self.config_entry.async_create_task(
-                self.hass, self.async_request_refresh(), "adt_control hold read"
-            )
-
-        @callback
-        def _expire(now: object) -> None:
-            # Still shown until a fresh read returns: dropping it here would show the
-            # stale read it was covering.
-            hold.expired = True
-            _read(now)
+            # At expiry too: the hold stays until this fresh read returns. Dropping it
+            # here would show the stale read it was covering.
+            self._request_read()
 
         hold.timers = [
-            *(async_call_later(self.hass, d, _read) for d in PUSHED_STATE_READS),
-            async_call_later(self.hass, PUSHED_STATE_HOLD, _expire),
+            async_call_later(self.hass, delay, _read)
+            for delay in (*PUSHED_STATE_READS, PUSHED_STATE_HOLD)
         ]
         self._pushed[sensor_id] = hold
 
@@ -378,4 +389,7 @@ class AdtCoordinator(DataUpdateCoordinator[AdtData]):
         for hold in self._pushed.values():
             hold.cancel()
         self._pushed.clear()
+        self._read_again = False
+        if self._read_task is not None:
+            self._read_task.cancel()
         await super().async_shutdown()

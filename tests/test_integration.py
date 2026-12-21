@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 import json
 
@@ -292,18 +293,31 @@ async def test_opened_closed_push_shows_a_brief_open(
     await hass.async_block_till_done()
     assert seen == ["on", "off"]
 
-    # A Closed push during the pulse ends it at once.
+    # A Closed push during the pulse ends it at once; an Opened push ends the pulse
+    # and keeps the zone open.
     seen.clear()
     await coordinator.async_handle_push(door_event(1, 100))
     await hass.async_block_till_done()
     await coordinator.async_handle_push(door_event(1, 0))
     await hass.async_block_till_done()
     assert seen == ["on", "off"]
+    await coordinator.async_handle_push(door_event(1, 100))
+    await coordinator.async_handle_push(door_event(1, 15))
+    await hass.async_block_till_done()
+    assert not coordinator.is_pulsing(f"{UNIT}-1")
+    assert coordinator.pushed_state(f"{UNIT}-1") == 2  # OPEN
+    assert hass.states.get(DOOR).state == "on"
 
     # Unknown device, no event type, a motion zone, or a monitoring event: nothing set.
     monitoring = PushMessage.parse(
         json.dumps(
-            {"UnitId": int(UNIT), "DeviceId": 2, "EventType": 0, "CorrelatedEventId": 5}
+            {
+                "EventDateUtc": "2026-12-21T17:47:24.117Z",
+                "UnitId": int(UNIT),
+                "DeviceId": 2,
+                "EventType": 0,
+                "CorrelatedEventId": 5,
+            }
         )
     )
     for stray, sid in (
@@ -422,34 +436,85 @@ async def test_hold_expiry_waits_for_a_fresh_read(
     await hass.async_block_till_done()
     assert hass.states.get(DOOR).state == "off"
 
-    # REST catches up, and no read happens before the hold's expiry fires (reads are
-    # held back here: moving the clock this far would also time out the fake's HTTP).
+    # REST catches up with no read in between. The hold's reads at 21 and 40 s and
+    # its expiry at 60 s each ask for a read (recorded here, not run: moving the clock
+    # this far would also time out the fake's HTTP); until one runs, nothing flips.
     fake.sensor_overrides[sid] = 1
-    real_refresh = coordinator.async_request_refresh
-
-    async def no_read() -> None:
-        return None
-
-    coordinator.async_request_refresh = no_read
+    asked: list[float] = []
+    real_request = coordinator._request_read
+    coordinator._request_read = lambda: asked.append(1)
     for seconds in (21, 40, 61):
         later(hass, seconds)
         await hass.async_block_till_done()
-    coordinator.async_request_refresh = real_refresh
-    assert coordinator._pushed[sid].expired
-    assert hass.states.get(DOOR).state == "off"
-    # The next read ends it, with the fresh state.
-    await coordinator.async_refresh()
-    assert coordinator.pushed_state(sid) is None
+    coordinator._request_read = real_request
+    assert len(asked) == 3
+    assert coordinator.pushed_state(sid) is not None
     assert "on" not in seen
-    assert hass.states.get(DOOR).state == "off"
 
-    # REST never catches up: after expiry the next read is believed.
-    await coordinator.async_handle_push(door_event(1, 0))
+    # REST never caught up: the first read completing after the hold's 60 s ends it,
+    # whatever it says.
     fake.sensor_overrides[sid] = 2
-    coordinator._pushed[sid].expired = True
+    coordinator._pushed[sid].set_at -= 61
     await coordinator.async_refresh()
     assert coordinator.pushed_state(sid) is None
     assert hass.states.get(DOOR).state == "on"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_a_read_does_not_end_a_hold_replaced_while_it_ran(
+    hass: HomeAssistant, fake: FakeAdt
+) -> None:
+    """Only the hold the read started with can be ended by it."""
+    entry = await _setup(hass, fake)
+    coordinator = entry.runtime_data.coordinator
+    sid = f"{UNIT}-1"
+    await coordinator.async_handle_push(door_event(1, 0))
+    settle(coordinator, sid)
+    first = coordinator._pushed[sid]
+    real_get_sensors = coordinator.client.get_sensors
+
+    async def push_again_during_read(ids):
+        result = await real_get_sensors(ids)  # reads "closed": agrees with both
+        await coordinator.async_handle_push(door_event(1, 0))
+        return result
+
+    coordinator.client.get_sensors = push_again_during_read
+    await coordinator.async_refresh()
+    coordinator.client.get_sensors = real_get_sensors
+    assert coordinator._pushed[sid] is not first
+    assert coordinator.pushed_state(sid) is not None
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_reads_asked_for_during_a_read_are_not_dropped(
+    hass: HomeAssistant, fake: FakeAdt
+) -> None:
+    """A push during a running read gets a read of its own; a burst shares one."""
+    entry = await _setup(hass, fake)
+    coordinator = entry.runtime_data.coordinator
+    real_get_sensors = coordinator.client.get_sensors
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    reads = 0
+
+    async def gated(ids):
+        nonlocal reads
+        reads += 1
+        started.set()
+        await gate.wait()
+        return await real_get_sensors(ids)
+
+    coordinator.client.get_sensors = gated
+    await coordinator.async_handle_push(door_event(1, 0))
+    async with asyncio.timeout(5):
+        await started.wait()
+    assert reads == 1  # running, blocked
+    for _ in range(3):
+        await coordinator.async_handle_push(door_event(1, 15))
+    gate.set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert reads == 2
+    coordinator.client.get_sensors = real_get_sensors
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
@@ -465,8 +530,17 @@ async def test_unload_with_pulse_and_hold_pending(
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert not coordinator._pulses
     assert not coordinator._pushed
+    reads = 0
+
+    async def counting(ids):
+        nonlocal reads
+        reads += 1
+        return {}
+
+    coordinator.client.get_sensors = counting
     later(hass, 120)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert reads == 0
 
 
 # ---- round two
